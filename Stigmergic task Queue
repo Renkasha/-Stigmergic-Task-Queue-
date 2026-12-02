@@ -1,0 +1,281 @@
+### Directory Layout (the medium)
+
+```
+tasks/
+├── queue/          # pending tasks (stimulates claiming)
+├── active/         # claimed tasks (shows who is working)
+├── done/           # completed (positive reinforcement trace)
+├── failed/         # failed (negative / learning trace)
+└── pheromones.json # optional global priority scores that decay
+```
+
+### Complete Python Implementation
+
+```python
+#!/usr/bin/env python3
+"""
+Stigmergic Task Queue
+Indirect coordination via filesystem traces.
+No direct agent-to-agent messaging.
+"""
+
+import json
+import time
+import uuid
+import shutil
+from pathlib import Path
+from datetime import datetime, timezone
+from typing import Optional, Dict, Any, List
+
+class StigmergicQueue:
+    def __init__(self, root: str = "tasks"):
+        self.root = Path(root)
+        self.queue_dir = self.root / "queue"
+        self.active_dir = self.root / "active"
+        self.done_dir = self.root / "done"
+        self.failed_dir = self.root / "failed"
+        self.pheromone_file = self.root / "pheromones.json"
+
+        for d in [self.queue_dir, self.active_dir, self.done_dir, self.failed_dir]:
+            d.mkdir(parents=True, exist_ok=True)
+
+        if not self.pheromone_file.exists():
+            self._write_pheromones({})
+
+    # ──────────────────────────────────────────────
+    # Core stigmergic operations
+    # ──────────────────────────────────────────────
+
+    def submit(self, title: str, payload: Dict[str, Any] = None,
+               priority: float = 1.0, tags: List[str] = None) -> str:
+        """Leave a new task trace in the queue (stimulates future claiming)."""
+        task_id = str(uuid.uuid4())[:8]
+        task = {
+            "id": task_id,
+            "title": title,
+            "payload": payload or {},
+            "priority": priority,
+            "tags": tags or [],
+            "created_at": self._now(),
+            "status": "queued"
+        }
+        path = self.queue_dir / f"{task_id}.json"
+        self._write_json(path, task)
+        self._boost_pheromone(task_id, priority)
+        return task_id
+
+    def claim(self, agent_id: str, preferred_tags: List[str] = None) -> Optional[Dict]:
+        """
+        Sense the environment and claim one task.
+        Uses priority + tag match + pheromone as the stimulation rule.
+        Atomic move = the claim trace.
+        """
+        candidates = []
+        for path in self.queue_dir.glob("*.json"):
+            task = self._read_json(path)
+            if not task:
+                continue
+            score = self._score_task(task, preferred_tags)
+            candidates.append((score, path, task))
+
+        if not candidates:
+            return None
+
+        # Highest stimulation wins
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        score, path, task = candidates[0]
+
+        # Atomic claim via rename (filesystem as mutex)
+        active_path = self.active_dir / path.name
+        try:
+            path.rename(active_path)
+        except FileNotFoundError:
+            # Another agent claimed it first (classic stigmergic race)
+            return None
+
+        task["status"] = "active"
+        task["claimed_by"] = agent_id
+        task["claimed_at"] = self._now()
+        self._write_json(active_path, task)
+        return task
+
+    def complete(self, task_id: str, result: Dict[str, Any] = None):
+        """Move task to done/ — positive feedback trace."""
+        path = self.active_dir / f"{task_id}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"Task {task_id} not active")
+
+        task = self._read_json(path)
+        task["status"] = "done"
+        task["completed_at"] = self._now()
+        task["result"] = result or {}
+
+        done_path = self.done_dir / path.name
+        self._write_json(done_path, task)
+        path.unlink()
+        self._decay_pheromone(task_id, factor=0.3)  # success reduces urgency
+
+    def fail(self, task_id: str, error: str, retry: bool = False):
+        """Move to failed/ or re-queue with lower priority."""
+        path = self.active_dir / f"{task_id}.json"
+        if not path.exists():
+            raise FileNotFoundError(f"Task {task_id} not active")
+
+        task = self._read_json(path)
+        task["status"] = "failed"
+        task["error"] = error
+        task["failed_at"] = self._now()
+
+        if retry:
+            task["priority"] *= 0.6          # negative feedback
+            task["status"] = "queued"
+            task.pop("claimed_by", None)
+            task.pop("claimed_at", None)
+            new_path = self.queue_dir / path.name
+            self._write_json(new_path, task)
+            self._boost_pheromone(task_id, task["priority"])
+        else:
+            failed_path = self.failed_dir / path.name
+            self._write_json(failed_path, task)
+
+        path.unlink()
+
+    # ──────────────────────────────────────────────
+    # Sensing / observation (read-only traces)
+    # ──────────────────────────────────────────────
+
+    def list_queue(self) -> List[Dict]:
+        return [self._read_json(p) for p in self.queue_dir.glob("*.json")]
+
+    def list_active(self) -> List[Dict]:
+        return [self._read_json(p) for p in self.active_dir.glob("*.json")]
+
+    def status(self) -> Dict[str, int]:
+        return {
+            "queued": len(list(self.queue_dir.glob("*.json"))),
+            "active": len(list(self.active_dir.glob("*.json"))),
+            "done": len(list(self.done_dir.glob("*.json"))),
+            "failed": len(list(self.failed_dir.glob("*.json"))),
+        }
+
+    # ──────────────────────────────────────────────
+    # Pheromone layer (quantitative stigmergy)
+    # ──────────────────────────────────────────────
+
+    def _score_task(self, task: Dict, preferred_tags: List[str] = None) -> float:
+        base = task.get("priority", 1.0)
+        pher = self._get_pheromone(task["id"])
+        tag_bonus = 0.0
+        if preferred_tags and task.get("tags"):
+            overlap = set(preferred_tags) & set(task["tags"])
+            tag_bonus = len(overlap) * 0.4
+        # Simple age bonus so old tasks don't starve
+        age_hours = (time.time() - self._parse_time(task["created_at"])) / 3600
+        age_bonus = min(age_hours * 0.05, 1.5)
+        return base + pher + tag_bonus + age_bonus
+
+    def _boost_pheromone(self, task_id: str, amount: float):
+        pher = self._read_pheromones()
+        pher[task_id] = pher.get(task_id, 0.0) + amount
+        self._write_pheromones(pher)
+
+    def _decay_pheromone(self, task_id: str, factor: float = 0.5):
+        pher = self._read_pheromones()
+        if task_id in pher:
+            pher[task_id] *= factor
+            if pher[task_id] < 0.05:
+                del pher[task_id]
+            self._write_pheromones(pher)
+
+    def decay_all_pheromones(self, factor: float = 0.92):
+        """Call periodically — pheromone evaporation."""
+        pher = self._read_pheromones()
+        for k in list(pher.keys()):
+            pher[k] *= factor
+            if pher[k] < 0.05:
+                del pher[k]
+        self._write_pheromones(pher)
+
+    # ──────────────────────────────────────────────
+    # Helpers
+    # ──────────────────────────────────────────────
+
+    def _now(self) -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def _parse_time(self, iso: str) -> float:
+        return datetime.fromisoformat(iso).timestamp()
+
+    def _read_json(self, path: Path) -> Optional[Dict]:
+        try:
+            return json.loads(path.read_text())
+        except Exception:
+            return None
+
+    def _write_json(self, path: Path, data: Dict):
+        path.write_text(json.dumps(data, indent=2))
+
+    def _read_pheromones(self) -> Dict:
+        return self._read_json(self.pheromone_file) or {}
+
+    def _write_pheromones(self, data: Dict):
+        self._write_json(self.pheromone_file, data)
+
+    def _get_pheromone(self, task_id: str) -> float:
+        return self._read_pheromones().get(task_id, 0.0)
+
+
+# ────────────────────────────────────────────────
+# Example agent loop (purely stigmergic)
+# ────────────────────────────────────────────────
+
+def example_agent(agent_id: str, preferred_tags: List[str] = None):
+    q = StigmergicQueue()
+    print(f"[{agent_id}] sensing environment...")
+
+    task = q.claim(agent_id, preferred_tags)
+    if not task:
+        print(f"[{agent_id}] no stimulating tasks found")
+        return
+
+    print(f"[{agent_id}] claimed: {task['title']} ({task['id']})")
+
+    # Simulate work
+    time.sleep(1.5)
+
+    # Success path
+    q.complete(task["id"], result={"output": f"Processed by {agent_id}"})
+    print(f"[{agent_id}] completed {task['id']}")
+
+
+if __name__ == "__main__":
+    q = StigmergicQueue()
+
+    # Seed some tasks (these are the initial traces)
+    q.submit("Implement login API", {"endpoint": "/auth"}, priority=2.0, tags=["backend"])
+    q.submit("Design landing page", {"page": "home"}, priority=1.5, tags=["frontend"])
+    q.submit("Write unit tests", {"module": "auth"}, priority=1.8, tags=["backend", "testing"])
+    q.submit("Update docs", priority=0.8, tags=["docs"])
+
+    print("Initial status:", q.status())
+    print()
+
+    # Two agents with different affinities
+    example_agent("builder-backend", preferred_tags=["backend"])
+    example_agent("builder-frontend", preferred_tags=["frontend"])
+
+    print("\nFinal status:", q.status())
+```
+
+### How the Mechanisms Map
+
+|Stigmergy concept  |Implementation                                     |
+|-------------------|---------------------------------------------------|
+|Medium             |`tasks/` directories + JSON files                  |
+|Trace              |Task files + `pheromones.json`                     |
+|Stimulation rule   |`_score_task()` (priority + pheromone + tags + age)|
+|Claim (action)     |Atomic `rename()` into `active/`                   |
+|Positive feedback  |Move to `done/` + pheromone decay                  |
+|Negative feedback  |Re-queue with reduced priority or `failed/`        |
+|Evaporation        |`decay_all_pheromones()`                           |
+|No direct messaging|Agents only read/write the filesystem              |
